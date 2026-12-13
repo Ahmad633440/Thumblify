@@ -85,11 +85,12 @@ export async function generateThumbnailAction(data: ThumbnailRequestBody) {
             data: JSON.parse(JSON.stringify(thumbnail))
         };
 
-    } catch (error: any) {
-        console.error('Error generating thumbnail:', error);
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : 'Failed to generate thumbnail';
+        console.error('Error generating thumbnail:', message);
         return {
             success: false,
-            message: error.message || 'Failed to generate thumbnail'
+            message
         };
     }
 }
@@ -164,11 +165,12 @@ Make the recreated thumbnail in ${aspect_ratio} aspect ratio, clear, engaging, a
             data: JSON.parse(JSON.stringify(thumbnail))
         };
 
-    } catch (error: any) {
-        console.error('Error recreating thumbnail:', error);
+    } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : 'Failed to recreate thumbnail';
+        console.error('Error recreating thumbnail:', message);
         return {
             success: false,
-            message: error.message || 'Failed to recreate thumbnail'
+            message
         };
     }
 }

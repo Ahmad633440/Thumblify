@@ -32,7 +32,7 @@ Users can upload an image or provide a URL, customize styles, and generate impro
 
 ### AI Integration
 
-- Hugging Face API (FLUX.1-schnell) for image generation
+- Hugging Face Inference Providers (Qwen-Image) for image generation
 
 ---
 
@@ -97,7 +97,7 @@ Create `.env` file inside `server/`
 PORT=5000
 MONGODB_URI=your_mongodb_connection
 HUGGINGFACE_API_KEY=your_api_key
-HUGGINGFACE_MODEL=FLUX.1-schnell
+HUGGINGFACE_MODEL=Qwen/Qwen-Image
 ```
 
 ---
