@@ -2,7 +2,8 @@
 
 import connectDB from "@/lib/config/db";
 import Thumbnail from "@/models/Thumbnail";
-import { generateHuggingFaceImage, generateHuggingFaceImageFromImage } from '@/lib/config/ai';
+import { generateHuggingFaceImage } from '@/lib/config/ai';
+import { imageToBase64, recreateThumbnail } from '@/lib/config/ai-img2img';
 
 interface ThumbnailRequestBody {
     title: string;
@@ -95,25 +96,6 @@ export async function generateThumbnailAction(data: ThumbnailRequestBody) {
     }
 }
 
-async function getImageDataUrl(imageInput: string) {
-    if (imageInput.startsWith('data:')) {
-        return imageInput;
-    }
-
-    try {
-        const response = await fetch(imageInput);
-        if (!response.ok) {
-            throw new Error(`Failed to fetch image from URL: ${response.statusText}`);
-        }
-        const buffer = await response.arrayBuffer();
-        const contentType = response.headers.get('content-type') || 'image/png';
-        const base64Data = Buffer.from(buffer).toString('base64');
-        return `data:${contentType};base64,${base64Data}`;
-    } catch (e: any) {
-        throw new Error(`Error fetching image from URL: ${e.message}`);
-    }
-}
-
 export async function recreateThumbnailAction(data: {
     imageInput: string;
     prompt: string;
@@ -124,9 +106,28 @@ export async function recreateThumbnailAction(data: {
 
         const { imageInput, prompt: user_prompt, aspect_ratio } = data;
 
-        if (!imageInput) {
+        if (!imageInput?.trim()) {
             throw new Error("Image input (upload or URL) is required");
         }
+        if (!user_prompt?.trim()) {
+            throw new Error("Please describe the changes you want to make");
+        }
+
+        let imageB64: string;
+        if (imageInput.startsWith('data:')) {
+            const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(imageInput);
+            if (!match) {
+                throw new Error("Uploaded image is invalid");
+            }
+            const imageFile = new File([Buffer.from(match[2], 'base64')], 'upload', { type: match[1] });
+            imageB64 = await imageToBase64(imageFile);
+        } else {
+            imageB64 = await imageToBase64(imageInput);
+        }
+
+        const systemPrompt = `You are an AI thumbnail copy maker. Below is an input image. Please recreate it as a new high-quality, professional, and visually stunning thumbnail with the following requested changes:
+"${user_prompt.trim()}"
+Make the recreated thumbnail in ${aspect_ratio} aspect ratio, clear, engaging, and impossible to ignore.`;
 
         // Create initial thumbnail document in DB
         const thumbnail = await Thumbnail.create({
@@ -138,23 +139,10 @@ export async function recreateThumbnailAction(data: {
             isGenerating: true
         });
 
-        const imageDataUrl = await getImageDataUrl(imageInput);
-
-        const systemPrompt = `You are an AI thumbnail copy maker. Below is an input image. Please recreate it as a new high-quality, professional, and visually stunning thumbnail with the following requested changes:
-"${user_prompt || 'Enhance the original thumbnail to be more click-worthy and professional.'}"
-Make the recreated thumbnail in ${aspect_ratio} aspect ratio, clear, engaging, and impossible to ignore.`;
-
-        const generatedImage = await generateHuggingFaceImageFromImage(imageDataUrl, systemPrompt, aspect_ratio);
-
-        if (!generatedImage?.base64) {
-            throw new Error('No image data returned from Hugging Face');
-        }
-
-        const finalBase64 = generatedImage.base64;
-        const mimeType = generatedImage.mimeType || 'image/png';
+        const imageDataUrl = await recreateThumbnail({ imageB64, prompt: systemPrompt });
 
         // Updating the thumbnail in DB
-        thumbnail.image_url = `data:${mimeType};base64,${finalBase64}`;
+        thumbnail.image_url = imageDataUrl;
         thumbnail.prompt_used = systemPrompt;
         thumbnail.isGenerating = false;
         await thumbnail.save();

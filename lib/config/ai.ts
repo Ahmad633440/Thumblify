@@ -1,119 +1,25 @@
-import {
-    InferenceClient,
-    InferenceClientHubApiError,
-    InferenceClientProviderApiError,
-} from '@huggingface/inference';
-
 const requestTimeoutMs = 90_000;
 
-function aspectRatioToSize(aspectRatio = '16:9', isTurbo = false) {
-    if (isTurbo) {
-        switch (aspectRatio) {
-            case '1:1':
-                return { width: 1024, height: 1024 };
-            case '9:16':
-                return { width: 720, height: 1280 };
-            default:
-                return { width: 1280, height: 720 };
-        }
-    }
-
-    switch (aspectRatio) {
-        case '1:1':
-            return { width: 1328, height: 1328 };
-        case '9:16':
-            return { width: 928, height: 1664 };
-        default:
-            return { width: 1664, height: 928 };
-    }
-}
-
-function editAspectRatioToSize(aspectRatio = '16:9') {
+function aspectRatioToSize(aspectRatio = '16:9') {
     switch (aspectRatio) {
         case '1:1':
             return { width: 1024, height: 1024 };
         case '9:16':
-            return { width: 864, height: 1536 };
+            return { width: 720, height: 1280 };
         default:
-            return { width: 1536, height: 864 };
+            return { width: 1280, height: 720 };
     }
 }
 
-function getHttpStatus(error: unknown) {
-    if (
-        error instanceof InferenceClientProviderApiError ||
-        error instanceof InferenceClientHubApiError
-    ) {
-        return error.httpResponse.status;
+function getCloudflareConfig() {
+    const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+    const apiToken = process.env.CLOUDFLARE_API_TOKEN;
+    const model = process.env.CLOUDFLARE_IMAGE_MODEL;
+
+    if (!accountId?.trim() || !apiToken?.trim() || !model?.trim()) {
+        throw new Error('Cloudflare image generation is not configured on the server.');
     }
-}
-
-function getPublicError(error: unknown) {
-    switch (getHttpStatus(error)) {
-        case 401:
-            return 'Hugging Face rejected the server token. Check its Inference Providers permission.';
-        case 402:
-            return 'Hugging Face Inference Providers credits are exhausted. Check your account billing.';
-        case 403:
-            return 'Hugging Face denied access. Check the token permissions and provider settings.';
-        case 429:
-            return 'Image generation is rate limited. Please wait a moment and try again.';
-        case 503:
-            return 'The image model is loading or temporarily unavailable. Please try again shortly.';
-        default:
-            if (error instanceof Error && error.name === 'AbortError') {
-                return 'Image generation timed out. Please try again.';
-            }
-            if (error instanceof TypeError) {
-                return 'Could not reach the image provider. Please check the connection and try again.';
-            }
-            return 'Image generation failed. Please try again.';
-    }
-}
-
-function getApiKey() {
-    const apiKey = process.env.HUGGINGFACE_API_KEY;
-    if (!apiKey?.trim()) {
-        throw new Error('Missing HUGGINGFACE_API_KEY on the server.');
-    }
-    return apiKey;
-}
-
-function getImageModel() {
-    const model = process.env.HUGGINGFACE_MODEL;
-    if (!model?.trim()) {
-        throw new Error('Missing HUGGINGFACE_MODEL on the server.');
-    }
-    return model.trim();
-}
-
-function getImageEditModel() {
-    return `${getImageModel()}-Edit`;
-}
-
-async function requestImage<T>(
-    request: (client: InferenceClient, signal: AbortSignal) => Promise<T>,
-) {
-    const client = new InferenceClient(getApiKey());
-
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
-
-        try {
-            return await request(client, controller.signal);
-        } catch (error) {
-            if (getHttpStatus(error) === 503 && attempt === 0) {
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-                continue;
-            }
-            throw new Error(getPublicError(error));
-        } finally {
-            clearTimeout(timeout);
-        }
-    }
-
-    throw new Error(getPublicError(new Error('Image provider unavailable')));
+    return { accountId: accountId.trim(), apiToken, model: model.trim() };
 }
 
 function getImageMimeType(buffer: Buffer) {
@@ -131,15 +37,16 @@ function getImageMimeType(buffer: Buffer) {
     }
 }
 
-async function imageBlobToResult(image: Blob) {
-    if (!image.size) {
-        throw new Error('The image provider returned an empty image.');
+function imageBase64ToResult(image: string) {
+    const base64 = image.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+    const buffer = Buffer.from(base64, 'base64');
+    if (!buffer.length) {
+        throw new Error('Cloudflare returned an empty image.');
     }
 
-    const buffer = Buffer.from(await image.arrayBuffer());
     const mimeType = getImageMimeType(buffer);
     if (!mimeType) {
-        throw new Error('The image provider returned an invalid image.');
+        throw new Error('Cloudflare returned an invalid image.');
     }
 
     return {
@@ -148,7 +55,7 @@ async function imageBlobToResult(image: Blob) {
     };
 }
 
-function dataUrlToBlob(imageDataUrl: string) {
+function dataUrlToBase64(imageDataUrl: string) {
     const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(imageDataUrl);
     if (!match) {
         throw new Error('The input must be a base64-encoded image.');
@@ -158,31 +65,82 @@ function dataUrlToBlob(imageDataUrl: string) {
     if (!getImageMimeType(buffer)) {
         throw new Error('The input image is empty or invalid.');
     }
-    return new Blob([buffer], { type: match[1] });
+    return buffer.toString('base64');
+}
+
+async function requestCloudflareImage(
+    prompt: string,
+    aspectRatio: string,
+    inputImage?: string,
+) {
+    const { accountId, apiToken, model } = getCloudflareConfig();
+    const { width, height } = aspectRatioToSize(aspectRatio);
+    const isFluxSchnell = model.toLowerCase().endsWith('/flux-1-schnell');
+    const payload: Record<string, unknown> = isFluxSchnell
+        ? { prompt, steps: 4 }
+        : { prompt, width, height, num_steps: 20, guidance: 7.5 };
+
+    if (inputImage) {
+        payload.image_b64 = dataUrlToBase64(inputImage);
+    }
+
+    const encodedModel = model.split('/').map(encodeURIComponent).join('/');
+    const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${encodedModel}`;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
+
+    let response: Response;
+    try {
+        response = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${apiToken}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+        });
+    } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') {
+            throw new Error('Cloudflare image generation timed out. Please try again.');
+        }
+        throw new Error('Could not reach Cloudflare image generation. Please try again.');
+    } finally {
+        clearTimeout(timeout);
+    }
+
+    const result = await response.json().catch(() => null) as {
+        success?: boolean;
+        result?: { image?: string };
+        errors?: Array<{ message?: string }>;
+    } | null;
+    const providerMessage = result?.errors?.map((error) => error.message || '').join(' ') || '';
+
+    if (!response.ok || result?.success === false) {
+        console.error('Cloudflare Workers AI image request failed', { status: response.status });
+        if (response.status === 401) {
+            throw new Error('Cloudflare rejected the API token. Check its Workers AI permissions.');
+        }
+        if (response.status === 403) {
+            throw new Error('Cloudflare denied access. Check the account ID and token permissions.');
+        }
+        if (/daily|neurons|quota|limit/i.test(providerMessage)) {
+            throw new Error('Cloudflare Workers AI daily usage limit reached. Try again after the daily reset.');
+        }
+        if (response.status === 429) {
+            throw new Error('Cloudflare image generation is rate limited. Please try again later.');
+        }
+        throw new Error('Cloudflare image generation failed. Please try again.');
+    }
+
+    if (typeof result?.result?.image !== 'string' || !result.result.image) {
+        throw new Error('Cloudflare returned an empty image.');
+    }
+    return imageBase64ToResult(result.result.image);
 }
 
 export async function generateHuggingFaceImage(prompt: string, aspectRatio = '16:9') {
-    const model = getImageModel();
-    const isTurbo = model.toLowerCase() === 'tongyi-mai/z-image-turbo';
-    const { width, height } = aspectRatioToSize(aspectRatio, isTurbo);
-    const image = await requestImage((client, signal) =>
-        client.textToImage(
-            {
-                provider: 'fal-ai',
-                model,
-                inputs: prompt,
-                parameters: {
-                    image_size: { width, height },
-                    num_inference_steps: isTurbo ? 8 : 30,
-                    guidance_scale: isTurbo ? 0 : 2.5,
-                    output_format: 'png',
-                },
-            },
-            { retry_on_error: false, signal },
-        ),
-    );
-
-    return imageBlobToResult(image);
+    return requestCloudflareImage(prompt, aspectRatio);
 }
 
 export async function generateHuggingFaceImageFromImage(
@@ -190,22 +148,5 @@ export async function generateHuggingFaceImageFromImage(
     prompt: string,
     aspectRatio = '16:9',
 ) {
-    const { width, height } = editAspectRatioToSize(aspectRatio);
-    const image = await requestImage((client, signal) =>
-        client.imageToImage(
-            {
-                provider: 'wavespeed',
-                model: getImageEditModel(),
-                inputs: dataUrlToBlob(imageDataUrl),
-                parameters: {
-                    prompt,
-                    size: `${width}*${height}`,
-                    output_format: 'png',
-                },
-            },
-            { retry_on_error: false, signal },
-        ),
-    );
-
-    return imageBlobToResult(image);
+    return requestCloudflareImage(prompt, aspectRatio, imageDataUrl);
 }
